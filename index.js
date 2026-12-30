@@ -36,6 +36,7 @@ const MAX_MESSAGE_BYTES = intEnv('MAX_MESSAGE_BYTES', 64 * 1024);
 const RATE_WINDOW_MS = intEnv('RATE_WINDOW_MS', 10000);
 const RATE_MAX_MESSAGES = intEnv('RATE_MAX_MESSAGES', 60);
 const RATE_MAX_COMMANDS = intEnv('RATE_MAX_COMMANDS', 15);
+const ACCESS_CHECK_LIMIT = intEnv('ACCESS_CHECK_LIMIT', 5);
 const MAX_SESSIONS = intEnv('MAX_SESSIONS', 500);
 const ACK_TIMEOUT_MS = intEnv('ACK_TIMEOUT_MS', 15000);
 const ACCESS_WATCH_INTERVAL_MS = intEnv('ACCESS_WATCH_INTERVAL_MS', 3000);
@@ -297,6 +298,11 @@ function removeSession(session, reason) {
     }
   }
 
+  if (!session.registered) {
+    log('info', `connection closed (${reason}): ${session.id}`);
+    return;
+  }
+
   log('info', `session closed (${reason}): ${session.id} user=${session.userId} role=${session.role}`);
   broadcastToDevelopers({
     type: 'participant_left',
@@ -365,6 +371,7 @@ function handleRegister(session, message) {
     type: 'welcome',
     sessionId: session.id,
     role: session.role,
+    listed,
     serverTime: Date.now(),
     heartbeat: { intervalMs: HEARTBEAT_INTERVAL_MS, timeoutMs: HEARTBEAT_TIMEOUT_MS },
   });
@@ -486,6 +493,31 @@ function handleAck(session, message) {
   });
 }
 
+// Answers a single membership question ("is this userId listed in access.json?")
+// with true/false. It never returns the access list itself, and it must be
+// answered before register so a probe never creates (or replaces) a session.
+function handleAccessCheck(session, message) {
+  if (session.registered) {
+    return sendError(session.socket, 'already_registered', 'access_check is only available before register');
+  }
+
+  session.accessChecks = (session.accessChecks || 0) + 1;
+  if (session.accessChecks > ACCESS_CHECK_LIMIT) {
+    return sendError(session.socket, 'rate_limited', 'too many access checks on this connection');
+  }
+
+  const userId = cleanInt(message.userId, 0);
+  if (userId <= 0) {
+    return sendError(session.socket, 'invalid_access_check', 'access_check requires a valid numeric userId');
+  }
+
+  return safeSend(session.socket, {
+    type: 'access_check',
+    userId,
+    listed: isDeveloperId(userId),
+  });
+}
+
 function dispatch(session, message) {
   if (!message || typeof message !== 'object') {
     return sendError(session.socket, 'bad_message', 'expected a JSON object');
@@ -494,6 +526,8 @@ function dispatch(session, message) {
   switch (type) {
     case 'register':
       return handleRegister(session, message);
+    case 'access_check':
+      return handleAccessCheck(session, message);
     case 'participants': {
       if (!session.registered) {
         return sendError(session.socket, 'not_registered', 'register before requesting the participant list');
@@ -568,6 +602,7 @@ wss.on('connection', (socket, req) => {
     key: '',
     connectedAt: Date.now(),
     lastSeen: Date.now(),
+    accessChecks: 0,
     rate: { windowStart: Date.now(), count: 0, commands: 0 },
     remote: req.socket.remoteAddress || 'unknown',
   };
